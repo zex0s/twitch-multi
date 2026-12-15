@@ -1,13 +1,12 @@
 // ==UserScript==
 // @name         Twitch Multi
 // @namespace    https://github.com/zex0s/twitch-multi
-// @version      2.0.0
+// @version      2.0.1
 // @description  Watch 2 or 3 Twitch streams at once, each with its chat. Add streams from the sidebar, or open twitch.tv/channelA+channelB
 // @author       zex0s
 // @match        https://www.twitch.tv/*
 // @grant        none
 // @run-at       document-idle
-// @noframes
 // @updateURL    https://raw.githubusercontent.com/zex0s/twitch-multi/main/twitch-multi.user.js
 // @downloadURL  https://raw.githubusercontent.com/zex0s/twitch-multi/main/twitch-multi.user.js
 // ==/UserScript==
@@ -21,14 +20,36 @@
 // frame and shows channel and title on hover), so other Twitch scripts, like
 // Twitch Timeline, run in each one. Chats are popout chats.
 (() => {
+// Keeps a stream frame showing just the player: Twitch's nav and chat hidden,
+// theatre mode on (which fills the frame with the player)
+function tidy(d) {
+  if (!d?.head) return;
+  if (!d.querySelector('style.tm-frame')) {
+    const s = d.createElement('style');
+    s.className = 'tm-frame';
+    // In theatre mode the chat is .right-column--theatre and the player is sized to leave room for it
+    s.textContent = '.top-nav, .side-nav, .right-column, .channel-root__right-column { display: none !important; } .persistent-player { width: 100% !important; }';
+    d.head.append(s);
+  }
+  d.querySelector('button[aria-label^="Theatre Mode"]')?.click();
+}
+
+// Inside a stream frame of the multi view: tidy this frame from the inside
+// (Safari doesn't let the page do it from outside)
+if (window !== top) {
+  let multi = false;
+  try { multi = /^\/\w+(?:\+\w+){1,2}\/?$/.test(top.location.pathname); } catch {}
+  if (multi && /^\/\w+\/?$/.test(location.pathname)) setInterval(() => tidy(document), 250);
+  return;
+}
+
 const style = document.createElement('style');
 style.textContent = `
 .tm-box { position: absolute; inset: 0; z-index: 10; display: grid; background: #0e0e10; }
 /* Keeps that z-index inside main, so the top bar's search results and menus open over the streams */
 main:has(> .tm-box) { isolation: isolate; }
 .tm-box iframe { width: 100%; height: 100%; border: 0; display: block; min-width: 0; min-height: 0; }
-.tm-box .tm-player { height: auto; aspect-ratio: 16 / 9; }
-.tm-box.tm-v .tm-player { width: auto; height: 100%; justify-self: start; }
+.tm-box .tm-player { justify-self: start; align-self: start; } /* sized in layout() */
 
 /* Divider between two columns (or rows): drag it to resize them */
 .tm-handle { position: absolute; top: 0; bottom: 0; width: 9px; margin-left: -5px; z-index: 1; cursor: col-resize; }
@@ -105,22 +126,6 @@ const frame = (src, cls = '') => {
   return f;
 };
 
-// Keeps a player frame showing just the player: Twitch's nav and chat hidden,
-// theatre mode on (which fills the frame with the player)
-function tidy(f) {
-  let d;
-  try { d = f.contentDocument; } catch { return; }
-  if (!d?.head) return;
-  if (!d.querySelector('style.tm-frame')) {
-    const s = d.createElement('style');
-    s.className = 'tm-frame';
-    // In theatre mode the chat is .right-column--theatre and the player is sized to leave room for it
-    s.textContent = '.top-nav, .side-nav, .right-column, .channel-root__right-column { display: none !important; } .persistent-player { width: 100% !important; }';
-    d.head.append(s);
-  }
-  d.querySelector('button[aria-label^="Theatre Mode"]')?.click();
-}
-
 // Shows these channels. Frames already showing stay (moving or re-adding an
 // iframe reloads it), so adding or swapping a stream doesn't restart the
 // others: each frame is placed by grid-area, not by its place in the DOM.
@@ -160,13 +165,22 @@ function layout() {
     p.style.gridArea = vertical ? `${i + 1} / 1` : `1 / ${i + 1}`;
     c.style.gridArea = vertical ? `${i + 1} / 1` : `2 / ${i + 1}`;
   });
-  // Stacked: player and chat share their row, the chat starting where this
-  // row's player ends (rows of different heights have different player widths)
+  // Players are sized 16:9 here, not with CSS aspect-ratio, which Safari
+  // doesn't apply to iframes. Stacked: player and chat share their row, the
+  // chat starting where this row's player ends.
   names.forEach(n => {
     const [p, c] = frames.get(n);
-    const w = p.getBoundingClientRect().width;
-    c.style.marginLeft = vertical ? w + 'px' : '';
-    c.style.width = vertical ? `calc(100% - ${w}px)` : ''; // an iframe doesn't stretch on its own
+    if (vertical) {
+      p.style.height = '100%';
+      const w = Math.min(p.getBoundingClientRect().height * 16 / 9, box.clientWidth - MIN);
+      p.style.width = w + 'px';
+      c.style.marginLeft = w + 'px';
+      c.style.width = `calc(100% - ${w}px)`; // an iframe doesn't stretch on its own
+    } else {
+      p.style.width = '100%';
+      p.style.height = p.getBoundingClientRect().width * 9 / 16 + 'px';
+      c.style.marginLeft = c.style.width = '';
+    }
   });
   const b = box.getBoundingClientRect();
   handles.forEach((h, i) => {
@@ -375,7 +389,8 @@ setInterval(() => {
       names = [];
     }
   }
-  if (box) frames.forEach(([p]) => tidy(p));
+  // Also from out here, for userscript managers that don't run in frames
+  if (box) frames.forEach(([p]) => { try { tidy(p.contentDocument); } catch {} });
   // Twitch's own collapse arrow, so its layout follows; it also saves the
   // state, hence putting it back
   const arrow = document.querySelector('[data-a-target="side-nav-arrow"]');
