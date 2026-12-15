@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Multi
 // @namespace    https://github.com/zex0s/twitch-multi
-// @version      2.0.1
+// @version      2.1.0
 // @description  Watch 2 or 3 Twitch streams at once, each with its chat. Add streams from the sidebar, or open twitch.tv/channelA+channelB
 // @author       zex0s
 // @match        https://www.twitch.tv/*
@@ -28,7 +28,8 @@ function tidy(d) {
     const s = d.createElement('style');
     s.className = 'tm-frame';
     // In theatre mode the chat is .right-column--theatre and the player is sized to leave room for it
-    s.textContent = '.top-nav, .side-nav, .right-column, .channel-root__right-column { display: none !important; } .persistent-player { width: 100% !important; }';
+    // and the video fits the frame whatever its shape (letterboxed, not cropped)
+    s.textContent = '.top-nav, .side-nav, .right-column, .channel-root__right-column { display: none !important; } .persistent-player { width: 100% !important; } .video-player video { width: 100% !important; height: 100% !important; object-fit: contain !important; }';
     d.head.append(s);
   }
   d.querySelector('button[aria-label^="Theatre Mode"]')?.click();
@@ -48,16 +49,19 @@ style.textContent = `
 .tm-box { position: absolute; inset: 0; z-index: 10; display: grid; background: #0e0e10; }
 /* Keeps that z-index inside main, so the top bar's search results and menus open over the streams */
 main:has(> .tm-box) { isolation: isolate; }
+/* Every size is a grid track (worked out in layout()); the frames just fill their cells */
 .tm-box iframe { width: 100%; height: 100%; border: 0; display: block; min-width: 0; min-height: 0; }
-.tm-box .tm-player { justify-self: start; align-self: start; } /* sized in layout() */
 
-/* Divider between two columns (or rows): drag it to resize them */
-.tm-handle { position: absolute; top: 0; bottom: 0; width: 9px; margin-left: -5px; z-index: 1; cursor: col-resize; }
-.tm-handle::after { content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 1px; background: #2f2f35; }
-.tm-handle:hover::after, .tm-dragging .tm-handle::after { left: 3px; width: 3px; background: #a970ff; }
-.tm-v .tm-handle { top: auto; bottom: auto; left: 0; right: 0; width: auto; height: 9px; margin: -5px 0 0; cursor: row-resize; }
-.tm-v .tm-handle::after { top: 4px; bottom: auto; left: 0; right: 0; width: auto; height: 1px; }
-.tm-v .tm-handle:hover::after, .tm-v.tm-dragging .tm-handle::after { top: 3px; left: 0; width: auto; height: 3px; }
+/* Dividers, dragged to resize: a vertical line between columns, a horizontal one between rows */
+.tm-handle { position: absolute; z-index: 1; }
+.tm-handle::after { content: ""; position: absolute; background: #2f2f35; }
+.tm-handle:hover::after, .tm-handle.tm-held::after { background: #a970ff; }
+.tm-handle.tm-col { top: 0; bottom: 0; width: 9px; margin-left: -5px; cursor: col-resize; }
+.tm-handle.tm-col::after { top: 0; bottom: 0; left: 4px; width: 1px; }
+.tm-handle.tm-col:hover::after, .tm-handle.tm-col.tm-held::after { left: 3px; width: 3px; }
+.tm-handle.tm-row { left: 0; right: 0; height: 9px; margin-top: -5px; cursor: row-resize; }
+.tm-handle.tm-row::after { left: 0; right: 0; top: 4px; height: 1px; }
+.tm-handle.tm-row:hover::after, .tm-handle.tm-row.tm-held::after { top: 3px; height: 3px; }
 .tm-dragging iframe { pointer-events: none; } /* or the frames take the mouse mid-drag */
 .tm-dragging { user-select: none; }
 
@@ -103,7 +107,8 @@ const MAX = 3, MIN = 150;
 const plusIcon = s => `<svg viewBox="0 0 20 20" width="${s}" height="${s}" aria-hidden="true"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>`;
 const swapIcon = '<svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M4 7h12l-3-3M16 13H4l3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
-let box, current, names = [], vertical = false, sizes, key, handles = [];
+let box, current, names = [], vertical = false, sizes, key, handles = [], chatW, playerH;
+const clamp = (x, lo, hi) => Math.max(lo, Math.min(x, hi));
 const frames = new Map(); // channel -> [player, chat]
 // Sidebar: collapsed once on entering the multi view (it can still be opened
 // by hand there), expanded again on leaving if it was open before
@@ -147,78 +152,95 @@ function show(list) {
   key = `tm-sizes-${list.length}${vertical ? 'v' : ''}`;
   try { sizes = JSON.parse(localStorage.getItem(key)); } catch { sizes = null; }
   if (sizes?.length !== list.length) sizes = list.map(() => 1);
+  // Streams vs chats: stacked, the chat column's width (by default your own
+  // Twitch chat's, measured on channel pages); side by side, the players'
+  // height (by default 16:9)
+  chatW = +localStorage.getItem('tm-chat-w') || null;
+  playerH = +localStorage.getItem(`tm-player-h-${list.length}`) || null;
   handles.forEach(h => h.remove());
-  handles = sizes.slice(1).map((_, i) => handle(i));
+  handles = [...sizes.slice(1).map((_, i) => handle('stream', i)), handle('chat')];
   layout();
 }
 
 const cells = () => names.map(n => frames.get(n)[0]); // the players, one per column (or row)
+const chatWidth = () => clamp(chatW || +localStorage.getItem('tm-twitch-chat-w') || 340, MIN, box.clientWidth - MIN);
+const playerHeight = () => {
+  const sum = sizes.reduce((a, b) => a + b);
+  const widest = Math.max(...sizes.map(s => box.clientWidth * s / sum));
+  return clamp(playerH || widest * 9 / 16, MIN, box.clientHeight - MIN);
+};
 
+// Every size is a grid track worked out here: Safari can't size iframes
+// by aspect-ratio or by a percentage of a grid row
 function layout() {
-  if (!box) return;
-  box.classList.toggle('tm-v', vertical);
+  if (!box?.clientWidth) return;
   const track = sizes.map(c => `minmax(0, ${c}fr)`).join(' ');
-  box.style.gridTemplateColumns = vertical ? 'minmax(0, 1fr)' : track;
-  box.style.gridTemplateRows = vertical ? track : 'auto minmax(0, 1fr)';
+  box.style.gridTemplateColumns = vertical ? `minmax(0, 1fr) ${chatWidth()}px` : track;
+  box.style.gridTemplateRows = vertical ? track : `${playerHeight()}px minmax(0, 1fr)`;
   names.forEach((n, i) => {
     const [p, c] = frames.get(n);
     p.style.gridArea = vertical ? `${i + 1} / 1` : `1 / ${i + 1}`;
-    c.style.gridArea = vertical ? `${i + 1} / 1` : `2 / ${i + 1}`;
-  });
-  // Players are sized 16:9 here, not with CSS aspect-ratio, which Safari
-  // doesn't apply to iframes. Stacked: player and chat share their row, the
-  // chat starting where this row's player ends.
-  names.forEach(n => {
-    const [p, c] = frames.get(n);
-    if (vertical) {
-      p.style.height = '100%';
-      const w = Math.min(p.getBoundingClientRect().height * 16 / 9, box.clientWidth - MIN);
-      p.style.width = w + 'px';
-      c.style.marginLeft = w + 'px';
-      c.style.width = `calc(100% - ${w}px)`; // an iframe doesn't stretch on its own
-    } else {
-      p.style.width = '100%';
-      p.style.height = p.getBoundingClientRect().width * 9 / 16 + 'px';
-      c.style.marginLeft = c.style.width = '';
-    }
+    c.style.gridArea = vertical ? `${i + 1} / 2` : `2 / ${i + 1}`;
   });
   const b = box.getBoundingClientRect();
-  handles.forEach((h, i) => {
-    const r = cells()[i].getBoundingClientRect();
-    h.style.left = vertical ? '' : r.right - b.left + 'px';
-    h.style.top = vertical ? r.bottom - b.top + 'px' : '';
-  });
+  for (const h of handles) {
+    // Between streams: a column line side by side, a row line stacked; streams vs chats the other way round
+    const col = (h.kind === 'stream') !== vertical;
+    h.classList.toggle('tm-col', col);
+    h.classList.toggle('tm-row', !col);
+    const r = h.kind === 'stream' ? cells()[h.i].getBoundingClientRect()
+      : vertical ? frames.get(names[0])[1].getBoundingClientRect() : cells()[0].getBoundingClientRect();
+    h.style.left = col ? (h.kind === 'stream' ? r.right : r.left) - b.left + 'px' : '';
+    h.style.top = col ? '' : r.bottom - b.top + 'px';
+  }
 }
 
-// Divider i sits between columns (rows) i and i+1
-function handle(i) {
+// A divider: 'stream' i between streams i and i+1, or 'chat' between the streams and their chats
+function handle(kind, i) {
   const h = document.createElement('div');
   h.className = 'tm-handle';
-  const pos = e => vertical ? e.clientY : e.clientX;
-  const len = el => { const r = el.getBoundingClientRect(); return vertical ? r.height : r.width; };
+  Object.assign(h, { kind, i });
   h.onpointerdown = e => {
     e.preventDefault();
     box.classList.add('tm-dragging'); // frames ignore the mouse, so the page gets every move
-    const px = cells().map(len); // fr -> px for the drag
-    const pair = px[i] + px[i + 1], p0 = pos(e), s0 = px[i];
-    const move = e => {
-      px[i] = Math.min(pair - MIN, Math.max(MIN, s0 + pos(e) - p0));
-      px[i + 1] = pair - px[i];
-      sizes = px;
-      layout();
-    };
+    h.classList.add('tm-held');
+    const col = h.classList.contains('tm-col');
+    const pos = e => col ? e.clientX : e.clientY;
+    const p0 = pos(e);
+    let move, save;
+    if (kind === 'stream') {
+      const px = cells().map(el => { const r = el.getBoundingClientRect(); return col ? r.width : r.height; }); // fr -> px for the drag
+      const pair = px[i] + px[i + 1], s0 = px[i];
+      move = e => {
+        px[i] = clamp(s0 + pos(e) - p0, MIN, pair - MIN);
+        px[i + 1] = pair - px[i];
+        sizes = [...px];
+        layout();
+      };
+      save = () => localStorage.setItem(key, JSON.stringify(sizes));
+    } else if (vertical) {
+      const w0 = chatWidth();
+      move = e => { chatW = clamp(w0 - (pos(e) - p0), MIN, box.clientWidth - MIN); layout(); };
+      save = () => localStorage.setItem('tm-chat-w', chatW);
+    } else {
+      const h0 = playerHeight();
+      move = e => { playerH = clamp(h0 + pos(e) - p0, MIN, box.clientHeight - MIN); layout(); };
+      save = () => localStorage.setItem(`tm-player-h-${names.length}`, playerH);
+    }
     addEventListener('pointermove', move);
     addEventListener('pointerup', e => {
       move(e);
       removeEventListener('pointermove', move);
       box?.classList.remove('tm-dragging');
-      try { localStorage.setItem(key, JSON.stringify(sizes)); } catch {}
+      h.classList.remove('tm-held');
+      try { save(); } catch {}
     }, { once: true });
   };
-  // Double-click: back to even sizes
+  // Double-click: back to the default
   h.ondblclick = () => {
-    localStorage.removeItem(key);
-    sizes = names.map(() => 1);
+    if (kind === 'stream') { localStorage.removeItem(key); sizes = names.map(() => 1); }
+    else if (vertical) { localStorage.removeItem('tm-chat-w'); chatW = null; }
+    else { localStorage.removeItem(`tm-player-h-${names.length}`); playerH = null; }
     layout();
   };
   box.append(h);
@@ -389,6 +411,9 @@ setInterval(() => {
       names = [];
     }
   }
+  // Your Twitch chat's width on a normal channel page: the stacked layout's default chat width
+  const chatCol = !box && document.querySelector('.channel-root__right-column--expanded');
+  if (chatCol?.offsetWidth) try { localStorage.setItem('tm-twitch-chat-w', chatCol.offsetWidth); } catch {}
   // Also from out here, for userscript managers that don't run in frames
   if (box) frames.forEach(([p]) => { try { tidy(p.contentDocument); } catch {} });
   // Twitch's own collapse arrow, so its layout follows; it also saves the
