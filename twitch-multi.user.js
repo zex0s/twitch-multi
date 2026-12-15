@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Multi
 // @namespace    https://github.com/zex0s/twitch-multi
-// @version      2.2.0
+// @version      2.2.1
 // @description  Watch 2 or 3 Twitch streams at once, each with its chat. Add streams from the sidebar, or open twitch.tv/channelA+channelB
 // @author       zex0s
 // @match        https://www.twitch.tv/*
@@ -27,9 +27,18 @@ function tidy(d) {
   if (!d.querySelector('style.tm-frame')) {
     const s = d.createElement('style');
     s.className = 'tm-frame';
-    // In theatre mode the chat is .right-column--theatre and the player is sized to leave room for it
-    // and the video fits the frame whatever its shape (letterboxed, not cropped)
-    s.textContent = '.top-nav, .side-nav, .right-column, .channel-root__right-column { display: none !important; } .persistent-player { width: 100% !important; } .video-player video { width: 100% !important; height: 100% !important; object-fit: contain !important; }';
+    // Twitch's nav and chat (in theatre mode .right-column--theatre, its
+    // collapse button outside it) go; the player covers the whole frame, so
+    // nothing else on the page (like the info panel) shows, even where
+    // Safari lays the page out differently; the video fits inside it
+    // (letterboxed, not cropped)
+    s.textContent = `
+      .top-nav, .side-nav, .right-column, .channel-root__right-column, .right-column__toggle-visibility,
+      .toggle-visibility__right-column, [data-a-target="right-column__toggle-collapse-btn"] { display: none !important; }
+      .persistent-player { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-height: none !important; transform: none !important; z-index: 3000 !important; }
+      .persistent-player .video-player, .persistent-player .video-player__container, .persistent-player .video-ref { width: 100% !important; height: 100% !important; max-height: none !important; }
+      .video-player video { width: 100% !important; height: 100% !important; object-fit: contain !important; }
+      html, body { overflow: hidden !important; }`;
     d.head.append(s);
   }
   d.querySelector('button[aria-label^="Theatre Mode"]')?.click();
