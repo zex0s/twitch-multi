@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Multi
 // @namespace    https://github.com/zex0s/twitch-multi
-// @version      2.1.0
+// @version      2.2.0
 // @description  Watch 2 or 3 Twitch streams at once, each with its chat. Add streams from the sidebar, or open twitch.tv/channelA+channelB
 // @author       zex0s
 // @match        https://www.twitch.tv/*
@@ -46,14 +46,18 @@ if (window !== top) {
 
 const style = document.createElement('style');
 style.textContent = `
-.tm-box { position: absolute; inset: 0; z-index: 10; display: grid; background: #0e0e10; }
+/* Covers main's area, its left and top set from main; pinned to the window's
+   right and bottom edges so nothing can hang off the screen */
+.tm-box { position: fixed; right: 0; bottom: 0; z-index: 10; background: #0e0e10; }
 /* Keeps that z-index inside main, so the top bar's search results and menus open over the streams */
 main:has(> .tm-box) { isolation: isolate; }
-/* Every size is a grid track (worked out in layout()); the frames just fill their cells */
-.tm-box iframe { width: 100%; height: 100%; border: 0; display: block; min-width: 0; min-height: 0; }
+/* Every frame gets an exact position and size in pixels (layout()): Safari
+   sizes iframes by aspect-ratio or percentages wrongly */
+.tm-box > * { position: absolute; }
+.tm-box iframe { border: 0; display: block; }
 
 /* Dividers, dragged to resize: a vertical line between columns, a horizontal one between rows */
-.tm-handle { position: absolute; z-index: 1; }
+.tm-handle { z-index: 1; }
 .tm-handle::after { content: ""; position: absolute; background: #2f2f35; }
 .tm-handle:hover::after, .tm-handle.tm-held::after { background: #a970ff; }
 .tm-handle.tm-col { top: 0; bottom: 0; width: 9px; margin-left: -5px; cursor: col-resize; }
@@ -133,7 +137,7 @@ const frame = (src, cls = '') => {
 
 // Shows these channels. Frames already showing stay (moving or re-adding an
 // iframe reloads it), so adding or swapping a stream doesn't restart the
-// others: each frame is placed by grid-area, not by its place in the DOM.
+// others: each frame is placed by position, not by its place in the DOM.
 function show(list) {
   if (!box) {
     box = document.createElement('div');
@@ -147,8 +151,8 @@ function show(list) {
     frames.set(n, [frame('/' + n, 'tm-player'), frame(`/popout/${n}/chat?popout=`)]);
     box.append(...frames.get(n));
   }
-  // Sizes, kept per layout. Stored as fr so they scale with the window;
-  // minmax(0, …) as an iframe is otherwise at least 300px wide.
+  // Each stream's share of the space, kept per layout; shares, not px, so
+  // they scale with the window
   key = `tm-sizes-${list.length}${vertical ? 'v' : ''}`;
   try { sizes = JSON.parse(localStorage.getItem(key)); } catch { sizes = null; }
   if (sizes?.length !== list.length) sizes = list.map(() => 1);
@@ -162,7 +166,6 @@ function show(list) {
   layout();
 }
 
-const cells = () => names.map(n => frames.get(n)[0]); // the players, one per column (or row)
 const chatWidth = () => clamp(chatW || +localStorage.getItem('tm-twitch-chat-w') || 340, MIN, box.clientWidth - MIN);
 const playerHeight = () => {
   const sum = sizes.reduce((a, b) => a + b);
@@ -170,28 +173,34 @@ const playerHeight = () => {
   return clamp(playerH || widest * 9 / 16, MIN, box.clientHeight - MIN);
 };
 
-// Every size is a grid track worked out here: Safari can't size iframes
-// by aspect-ratio or by a percentage of a grid row
+// Each stream's share of the width (side by side) or height (stacked), in px
+const lengths = () => {
+  const sum = sizes.reduce((a, b) => a + b);
+  return sizes.map(s => (vertical ? box.clientHeight : box.clientWidth) * s / sum);
+};
+
+// Places every frame and divider at an exact position and size in pixels
 function layout() {
   if (!box?.clientWidth) return;
-  const track = sizes.map(c => `minmax(0, ${c}fr)`).join(' ');
-  box.style.gridTemplateColumns = vertical ? `minmax(0, 1fr) ${chatWidth()}px` : track;
-  box.style.gridTemplateRows = vertical ? track : `${playerHeight()}px minmax(0, 1fr)`;
-  names.forEach((n, i) => {
-    const [p, c] = frames.get(n);
-    p.style.gridArea = vertical ? `${i + 1} / 1` : `1 / ${i + 1}`;
-    c.style.gridArea = vertical ? `${i + 1} / 2` : `2 / ${i + 1}`;
+  const W = box.clientWidth, H = box.clientHeight;
+  const cw = vertical ? chatWidth() : 0, ph = vertical ? 0 : playerHeight();
+  const place = (el, x, y, w, h) => Object.assign(el.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px' });
+  const ends = [];
+  let at = 0;
+  lengths().forEach((len, i) => {
+    const [p, c] = frames.get(names[i]);
+    if (vertical) { place(p, 0, at, W - cw, len); place(c, W - cw, at, cw, len); }
+    else { place(p, at, 0, len, ph); place(c, at, ph, len, H - ph); }
+    ends.push(at += len);
   });
-  const b = box.getBoundingClientRect();
   for (const h of handles) {
     // Between streams: a column line side by side, a row line stacked; streams vs chats the other way round
     const col = (h.kind === 'stream') !== vertical;
     h.classList.toggle('tm-col', col);
     h.classList.toggle('tm-row', !col);
-    const r = h.kind === 'stream' ? cells()[h.i].getBoundingClientRect()
-      : vertical ? frames.get(names[0])[1].getBoundingClientRect() : cells()[0].getBoundingClientRect();
-    h.style.left = col ? (h.kind === 'stream' ? r.right : r.left) - b.left + 'px' : '';
-    h.style.top = col ? '' : r.bottom - b.top + 'px';
+    const v = h.kind === 'stream' ? ends[h.i] : vertical ? W - cw : ph;
+    h.style.left = col ? v + 'px' : '';
+    h.style.top = col ? '' : v + 'px';
   }
 }
 
@@ -209,7 +218,7 @@ function handle(kind, i) {
     const p0 = pos(e);
     let move, save;
     if (kind === 'stream') {
-      const px = cells().map(el => { const r = el.getBoundingClientRect(); return col ? r.width : r.height; }); // fr -> px for the drag
+      const px = lengths(); // shares -> px for the drag
       const pair = px[i] + px[i + 1], s0 = px[i];
       move = e => {
         px[i] = clamp(s0 + pos(e) - p0, MIN, pair - MIN);
@@ -427,8 +436,14 @@ setInterval(() => {
     weCollapsed = false;
     if (!expanded) arrow.click();
   }
-  // Inside main, so Twitch's top bar menus and search results still open over it
+  // Inside main, so Twitch's top bar menus and search results still open over
+  // it, and starting where main starts (it moves when the sidebar opens or closes)
   const main = document.querySelector('main');
-  if (box && main && box.parentElement !== main) main.append(box);
+  if (box && main) {
+    if (box.parentElement !== main) main.append(box);
+    const r = main.getBoundingClientRect();
+    if (box.style.left !== r.left + 'px') box.style.left = r.left + 'px';
+    if (box.style.top !== r.top + 'px') box.style.top = r.top + 'px';
+  }
 }, 250);
 })();
